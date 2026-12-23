@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	m "github.com/abhinav054/mentalist/internal/memory"
-	"github.com/abhinav054/mentalist/internal/telemetry"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"sort"
@@ -14,20 +13,18 @@ import (
 	"time"
 )
 
+// Feedback is an internal maintenance operation. Consumers ingest complete turns instead.
 func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.Answer, error) {
-	ctx, done := telemetry.Span(ctx, "memory_feedback")
-	defer done()
 	var empty m.Answer
 	if f.Key == "" || f.Interaction == "" || f.Answer == "" || f.Session == "" {
 		return empty, errors.New("key, target interaction, target answer and session required")
 	}
 	if f.EffectiveAt != nil && f.EffectiveAt.After(time.Now()) {
-		return empty, errors.New("effective_at cannot be in the future; submit the update when effective")
+		return empty, errors.New("effective_at cannot be in the future")
 	}
 	if f.Confidence < 0 || f.Confidence > 1 {
 		return empty, errors.New("invalid classification confidence")
 	}
-	requestHash := hash(f)
 	if f.Type == "" {
 		classified, err := s.Classifier.Classify(ctx, f.Message, f.Interaction, f.Answer)
 		if err != nil {
@@ -67,7 +64,7 @@ func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.An
 	var oldID, oldHash string
 	err = tx.QueryRow(ctx, `SELECT answer_id,request_hash FROM memory_feedback WHERE tenant_id=$1 AND idempotency_key=$2`, p.Tenant, f.Key).Scan(&oldID, &oldHash)
 	if err == nil {
-		if oldHash != requestHash {
+		if oldHash != hash(f) {
 			return empty, m.ErrConflict
 		}
 		return answer(ctx, tx, oldID, false)
@@ -75,6 +72,33 @@ func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.An
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return empty, err
 	}
+	var conversation string
+	err = tx.QueryRow(ctx, `SELECT i.conversation_id FROM memory_interactions i JOIN memory_answer_evidence e ON e.interaction_id=i.id WHERE i.id=$1 AND e.answer_id=$2 AND e.kind='generated' AND i.session_id=$3`, f.Interaction, f.Answer, f.Session).Scan(&conversation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return empty, m.ErrNotFound
+	}
+	if err != nil {
+		return empty, err
+	}
+	correctionID := uuid.NewString()
+	rv := msgv
+	if replacement != nil {
+		rv = replacement
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO memory_interactions(id,tenant_id,user_id,agent_id,session_id,conversation_id,prompt,response,prompt_embedding,response_embedding,model_id,llm_model,context,tool_calls,idempotency_key,request_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10::vector,$11,'user-feedback',$12,'[]',$13,$14)`, correctionID, p.Tenant, p.User, p.Agent, f.Session, conversation, message, f.Replacement, vector(msgv), vector(rv), s.Embed.ModelVersion(), j(map[string]string{"target_interaction_id": f.Interaction, "target_answer_id": f.Answer}), "feedback:"+f.Key, hash(f))
+	if err != nil {
+		return empty, err
+	}
+	a, err := s.applyFeedbackTx(ctx, tx, p, f, correctionID, replacement)
+	if err != nil {
+		return empty, err
+	}
+	return a, tx.Commit(ctx)
+}
+
+func (s *Store) applyFeedbackTx(ctx context.Context, tx pgx.Tx, p m.Principal, f m.Feedback, correctionID string, replacement []float32) (m.Answer, error) {
+	var empty m.Answer
+	var err error
 	// Lock the semantic group first, establishing a common lock order with Record and correction variant updates.
 	var group string
 	err = tx.QueryRow(ctx, `SELECT group_id FROM memory_answers WHERE id=$1`, f.Answer).Scan(&group)
@@ -97,14 +121,10 @@ func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.An
 		return empty, err
 	}
 	var dependent bool
-	var conversation string
-	err = tx.QueryRow(ctx, `SELECT cardinality(i.retrieved_memory_ids)>0,i.conversation_id FROM memory_interactions i JOIN memory_answer_evidence e ON e.interaction_id=i.id WHERE i.id=$1 AND e.answer_id=$2 AND e.kind='generated' AND i.session_id=$3`, f.Interaction, f.Answer, f.Session).Scan(&dependent, &conversation)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return empty, m.ErrNotFound
-	}
-	if err != nil {
+	if err = tx.QueryRow(ctx, `SELECT (cardinality(retrieved_memory_ids)>0 OR memory_influenced) FROM memory_interactions WHERE id=$1 AND session_id=$2`, f.Interaction, f.Session).Scan(&dependent); err != nil {
 		return empty, err
 	}
+	requestHash := hash(f)
 	before := a.State
 	beforeRaw := json.RawMessage(j(before))
 	now := time.Now().UTC()
@@ -122,16 +142,6 @@ func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.An
 	}
 	feedbackID := uuid.NewString()
 	_, err = tx.Exec(ctx, `INSERT INTO memory_feedback(id,tenant_id,answer_id,interaction_id,kind,payload,idempotency_key,request_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, feedbackID, p.Tenant, f.Answer, f.Interaction, f.Type, j(f), f.Key, requestHash)
-	if err != nil {
-		return empty, err
-	}
-	// Persist subsequent feedback itself as an immutable raw interaction, including non-corrections.
-	correctionID := uuid.NewString()
-	rv := msgv
-	if replacement != nil {
-		rv = replacement
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO memory_interactions(id,tenant_id,user_id,agent_id,session_id,conversation_id,prompt,response,prompt_embedding,response_embedding,model_id,llm_model,context,tool_calls,idempotency_key,request_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10::vector,$11,'user-feedback',$12,'[]',$13,$14)`, correctionID, p.Tenant, p.User, p.Agent, f.Session, conversation, message, f.Replacement, vector(msgv), vector(rv), s.Embed.ModelVersion(), j(map[string]string{"target_interaction_id": f.Interaction, "target_answer_id": f.Answer}), "feedback:"+f.Key, hash(f))
 	if err != nil {
 		return empty, err
 	}
@@ -187,11 +197,9 @@ func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.An
 	if err != nil {
 		return empty, err
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return empty, err
-	}
 	return a, nil
 }
+
 func (s *Store) reverse(ctx context.Context, tx pgx.Tx, p m.Principal, a *m.Answer, f m.Feedback) error {
 	if f.Reverses == "" {
 		return errors.New("reverses_feedback_id required")
@@ -304,7 +312,7 @@ func (s *Store) Drain(ctx context.Context, p m.Principal, sessionID string) (int
 			return 0, e
 		}
 		var exists, dependent bool
-		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_feedback WHERE interaction_id=$1),cardinality(retrieved_memory_ids)>0 FROM memory_interactions WHERE id=$1`, job.interaction).Scan(&exists, &dependent)
+		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_feedback WHERE interaction_id=$1),(cardinality(retrieved_memory_ids)>0 OR memory_influenced) FROM memory_interactions WHERE id=$1`, job.interaction).Scan(&exists, &dependent)
 		if e != nil {
 			return 0, e
 		}

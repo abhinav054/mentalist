@@ -72,7 +72,7 @@ func testStore(t testing.TB) (*Store, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = owner.Exec(ctx, migrations.Initial); err != nil {
+	if _, err = owner.Exec(ctx, migrations.Initial+migrations.Ingestion); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = owner.Exec(ctx, `INSERT INTO embedding_models(id,version,dimensions,configuration) VALUES('test-v1','test-v1',3,'{}'); CREATE INDEX test_hnsw ON memory_groups USING hnsw ((embedding::vector(3)) vector_cosine_ops) WHERE model_id='test-v1'`); err != nil {

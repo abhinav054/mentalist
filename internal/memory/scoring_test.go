@@ -136,3 +136,31 @@ func TestSemanticKeysAreBoundedAndPreserveFallbackConstraints(t *testing.T) {
 		t.Fatal("semantic key omitted constraints or exceeded fixed index size")
 	}
 }
+
+func TestAutomaticFeedbackForms(t *testing.T) {
+	for message, expected := range map[string]string{"Correction: Azure.": "explicit_correction", "We migrated to Azure.": "state_update", "We now use AWS?": "unrelated", "I now prefer dark mode.": "preference_update", "Yes, that's correct": "acceptance", "That's incorrect.": "disagreement"} {
+		f, err := (Rules{}).Classify(context.Background(), message, "i", "a")
+		if err != nil || f.Type != expected {
+			t.Errorf("%s: %+v %v", message, f, err)
+		}
+		if message == "Correction: Azure." && f.Replacement != "Azure." {
+			t.Fatal("replacement text lost", f)
+		}
+	}
+}
+func TestInternalSemanticInference(t *testing.T) {
+	a := InferSemantics("Which cloud provider do we use?", nil)
+	b := InferSemantics("What cloud platform do we use?", nil)
+	if a.Key("first") != b.Key("second") {
+		t.Fatal("known paraphrase separated")
+	}
+	c := InferSemantics("Which cloud provider do we use for billing?", nil)
+	d := InferSemantics("Which cloud provider do we use for reporting?", nil)
+	if c.Key("first") == d.Key("second") {
+		t.Fatal("entities lost")
+	}
+	a = InferSemantics("Which cloud provider is cheapest?", nil)
+	if a.Intent != "" {
+		t.Fatal("different question merged")
+	}
+}

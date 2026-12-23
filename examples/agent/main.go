@@ -13,17 +13,17 @@ func main() {
 	client := sdk.Client{BaseURL: "http://localhost:8080", Token: os.Getenv("MEMORY_TOKEN")}
 	ctx := context.Background()
 	session := uuid.NewString()
-	request := sdk.Request{Key: uuid.NewString(), Session: session, Conversation: "example", Prompt: "Which cloud provider do we use?", LLMModel: "example-agent", Semantics: sdk.Semantics{Intent: "cloud-provider", Entities: map[string]string{"project": "demo"}}}
-	answer, ids, err := client.Run(ctx, request, func(ctx context.Context, prompt, memoryContext string) (string, error) { // Replace this function with any LLM provider. The memory service has no LLM dependency.
-		fmt.Printf("Context supplied to agent:\n%s\n", memoryContext)
-		return "AWS", nil
-	})
+	// Every completed turn uses the same ingestion call, including confirmations and corrections.
+	for _, turn := range []struct{ prompt, response string }{{"Which cloud provider do we use?", "AWS"}, {"That's incorrect. We migrated to Azure.", "Understood, Azure is the current provider."}, {"Yes, that's correct.", "Thanks for confirming."}} {
+		result, err := client.Ingest(ctx, sdk.IngestRequest{Key: uuid.NewString(), Session: session, Prompt: turn.prompt, Response: turn.response})
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Stored interaction:", result.InteractionID)
+	}
+	memories, err := client.Retrieve(ctx, sdk.RetrieveRequest{Key: uuid.NewString(), Session: session, Prompt: "What cloud platform do we use?"})
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(answer, ids)
-	_, err = client.SubmitFeedback(ctx, sdk.Feedback{Key: uuid.NewString(), Session: session, Interaction: ids["interaction_id"], Answer: ids["answer_id"], Type: "explicit_correction", Message: "That's incorrect. We migrated to Azure.", Replacement: "Azure", Confidence: 1, Temporal: true})
-	if err != nil {
-		log.Fatal(err)
-	}
+	fmt.Println("Context for your next LLM call:\n" + memories.Context)
 }

@@ -8,20 +8,20 @@ import (
 	"flag"
 	"fmt"
 	"github.com/abhinav054/mentalist/embedding"
-	"github.com/abhinav054/mentalist/memory"
+	"github.com/abhinav054/mentalist/internal/memory"
 	"log"
 	"os"
 )
 
 type sample struct {
-	Kind           string           `json:"kind"`
-	Message        string           `json:"message"`
-	ExpectedType   string           `json:"expected_type"`
-	Left           string           `json:"left"`
-	Right          string           `json:"right"`
-	LeftSemantics  memory.Semantics `json:"left_semantics"`
-	RightSemantics memory.Semantics `json:"right_semantics"`
-	Equivalent     bool             `json:"equivalent"`
+	Kind         string          `json:"kind"`
+	Message      string          `json:"message"`
+	ExpectedType string          `json:"expected_type"`
+	Left         string          `json:"left"`
+	Right        string          `json:"right"`
+	LeftContext  json.RawMessage `json:"left_context"`
+	RightContext json.RawMessage `json:"right_context"`
+	Equivalent   bool            `json:"equivalent"`
 }
 
 func main() {
@@ -80,7 +80,9 @@ func main() {
 			for i, v := range vectors[0] {
 				sim += float64(v * vectors[1][i])
 			}
-			matched := s.LeftSemantics.Key(s.Left) == s.RightSemantics.Key(s.Right) && sim >= *threshold
+			left := memory.InferSemantics(s.Left, s.LeftContext)
+			right := memory.InferSemantics(s.Right, s.RightContext)
+			matched := left.Key(s.Left) == right.Key(s.Right) && sim >= *threshold
 			counts["grouping_total"]++
 			if matched == s.Equivalent {
 				counts["grouping_correct"]++

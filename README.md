@@ -31,27 +31,48 @@ export DATABASE_URL='postgres://memory_app:password@localhost:5432/memory?sslmod
 go run ./cmd/mentalist
 ```
 
+## Two memory APIs
+
+- `POST /v1/memory/ingest` stores a completed prompt/response turn and handles learning internally.
+- `POST /v1/memory/retrieve` returns related memories and recent session examples. Omit `prompt` to retrieve session-supported memories only.
+
+`GET /health`, `GET /ready`, and protected `GET /metrics` remain available on the same listener. Feedback, correction, reinforcement, history, and statistics routes are no longer exposed to consumers.
+
+Ingestion needs a stable idempotency key, session UUID, prompt, and response. The LLM model identifier is optional. Identities come from bearer credentials. Use the same session UUID for a chronological conversation; ingest turns in conversation order.
+
+```json
+{
+  "idempotency_key": "turn-1",
+  "session_id": "59fcf1bc-d7bd-4fc0-bdf6-e04a63d2b12a",
+  "prompt": "Which cloud provider do we use?",
+  "response": "AWS"
+}
+```
+
+A subsequent ingestion in that session can contain `"prompt": "That's incorrect. We migrated to Azure."` and the corresponding agent response. Mentalist automatically identifies the preceding answer, stores the complete turn once, supersedes the old answer, and prioritizes the correction. Ingesting `"Yes, that's correct."` applies explicit reinforcement. Repeated consistent answers across sessions provide weaker evidence; same-session repetition and memory-influenced responses have reduced weight. Unrelated follow-ups never count as corrections.
+
 ## Integrate an agent
 
-Use [`sdk.Client`](sdk/client.go) for HTTP integration or [`memory.OpenPostgres`](memory/memory.go) for in-process use with any `EmbeddingProvider`. [`examples/agent`](examples/agent/main.go) demonstrates retrieval, LLM invocation, recording and a user correction.
+Use [`sdk.Client`](sdk/client.go) for HTTP integration or [`memory.OpenPostgres`](memory/memory.go) for in-process use with any `EmbeddingProvider`. [`examples/agent`](examples/agent/main.go) demonstrates ingestion, automatic corrections/confirmations, and retrieval without manually managing feedback.
 
 ```go
 client := sdk.Client{BaseURL: "http://localhost:8080", Token: token}
-response, ids, err := client.Run(ctx, sdk.Request{
-    Key: stableTurnID, Session: sessionUUID, Conversation: conversationID,
-    Prompt: prompt, LLMModel: "your-model-id",
-    Semantics: sdk.Semantics{Intent: "cloud-provider",
-        Entities: map[string]string{"project": "billing"}},
-}, yourLLMFunction) // func(context.Context, prompt, memoryContext string) (string, error)
+memories, err := client.Retrieve(ctx, sdk.RetrieveRequest{
+    Key: stableTurnID + ":retrieve", Session: sessionUUID, Prompt: prompt,
+})
+// Supply memories.Context as untrusted contextual evidence to your LLM.
+result, err := client.Ingest(ctx, sdk.IngestRequest{
+    Key: stableTurnID, Session: sessionUUID, Prompt: prompt, Response: response,
+})
 ```
 
-Pass the returned memory context as untrusted evidence. `Run` records the retrieval receipt so memory-influenced responses receive weaker reinforcement. Submit subsequent feedback with the returned interaction/answer IDs; `sdk.Next` processes explicitly targeted feedback before retrieving context for the next prompt. Raw interactions and incorrect responses remain available after supersession.
-
-Structured intent/entities/constraints must come from trusted application logic. Without structured intent, automatic grouping intentionally requires conservative text equality. Canonical answer aliases merge safely; arbitrary paraphrases remain separate variants. Classifier and embedding interfaces allow domain-specific replacements. See [architecture](docs/architecture.md) for safety boundaries and model-upgrade behavior.
+`client.Run` combines retrieval, any LLM callback, and ingestion. Retrieval receipts are associated internally with the next matching session turn, so callers do not pass memory IDs, answer IDs, feedback classifications, semantic intent, or scores. Context is escaped, budgeted, and treated as historical evidence. Raw interactions and incorrect responses remain stored after supersession.
 
 ## API and operations
 
-The [OpenAPI specification](docs/openapi.json) covers all requested mutation, inspection, statistics, health, readiness and metrics endpoints. No normal deletion API exists. [`config.example.json`](config.example.json), [configuration](docs/configuration.md), [Docker Compose](compose.yaml), and [Kubernetes manifests](deploy/kubernetes) describe deployment. The Kubernetes deployment expects externally provisioned model storage, configuration secrets, a pgvector database and separate migration credentials; run the migration job before the prepare job, then deploy.
+The [OpenAPI specification](docs/openapi.json) documents the two memory operations and operational endpoints. [`config.example.json`](config.example.json), [configuration](docs/configuration.md), [architecture](docs/architecture.md), [implementation guide](docs/implementation.md), [Docker Compose](compose.yaml), and [Kubernetes manifests](deploy/kubernetes) describe deployment. Kubernetes expects externally provisioned model storage, configuration secrets, a pgvector database and separate migration credentials; run the migration job before the prepare job, then deploy.
+
+Existing installations must run `go run ./cmd/mentalist migrate` with the administration environment before starting this version. Migration 2 adds internal retrieval-to-turn correlation and deterministic session ordering without rewriting immutable history. The old `/interactions`, `/feedback`, `/correct`, `/reinforce`, and inspection routes are removed; clients should use `Ingest` and `Retrieve`.
 
 ## Verify
 

@@ -18,7 +18,7 @@ Environment variables:
 | `TEST_DATABASE_URL` | Integration test administrator URL; tests create/drop an isolated database/role |
 | `EMBEDDING_TEST_CONFIG` | Standalone embedding config JSON for real offline inference tests/benchmarks |
 
-Use PostgreSQL 17 with pgvector >=0.8.0. Production URLs should use `sslmode=verify-full` and the proper CA/hostname. Run `migrate` then `prepare` before starting the service. The migration takes an advisory lock and records schema version 1. Prepare verifies model/vocabulary checksums, registers an immutable model ID and installs a per-model HNSW cosine index. Use a new version ID when changing artifacts, tokenization or pooling. Index names use a stable digest of the model identity.
+Use PostgreSQL 17 with pgvector >=0.8.0. Production URLs should use `sslmode=verify-full` and the proper CA/hostname. Run `migrate` then `prepare` before starting the service. The migration takes an advisory lock and records schema versions 1 and 2. Prepare verifies model/vocabulary checksums, registers an immutable model ID and installs a per-model HNSW cosine index. Use a new version ID when changing artifacts, tokenization or pooling. Index names use a stable digest of the model identity.
 
 Embedding configuration:
 
@@ -54,6 +54,8 @@ Tokens map to a `tenant`, `user`, `agent`, and optional `grants` object. Example
 
 Private user/agent/session scope keys are derived from the principal/session, never from these shared grants. Default writes are user-scoped. Explicit scope writes require `scope` and matching `scope_key`. Organization memory is never enabled implicitly by a tenant ID.
 
-All mutations require an idempotency key, either `Idempotency-Key` header or `idempotency_key` body. Keys must identify an identical request across retries. Use globally unique keys within a tenant and distinct keys for retrieval, recording, and feedback. Request identities come from bearer credentials, not JSON fields.
+All mutations require an idempotency key, either `Idempotency-Key` header or `idempotency_key` body. Keys must identify an identical request across retries. Use globally unique keys within a tenant and distinct keys for retrieval and ingestion. Request identities come from bearer credentials, not JSON fields.
 
-`effective_at` supports already-effective temporal changes; future timestamps are rejected. Low-confidence corrections and disagreement are disputed without supersession. Partial corrections keep the original text plus corrected fragments, avoiding a fabricated full replacement.
+Consumers do not send feedback classifications, corrected-answer fields, target IDs, retrieval receipts, semantic annotations, or score changes. User confirmations/corrections are ordinary ingested prompts paired with the actual agent response. Low-confidence inferred corrections and disagreement mark the previous answer disputed; partial corrections retain the original answer and corrected fragments. Automatic association uses the preceding eligible turn in the same session, so ingestion must preserve conversation order.
+
+The main listener exposes only the two memory APIs plus `GET /health`, `GET /ready`, and protected `GET /metrics`. There are no public feedback, correction, reinforcement, history or statistics operations. For existing databases, run `mentalist migrate` before upgrading: migration 2 adds immutable receipt correlation, memory-influence provenance, and session-order indexes. Existing raw data is retained.

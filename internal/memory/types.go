@@ -78,7 +78,7 @@ func Canonical(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.ReplaceAll(s, "amazon web services", "aws")
 	s = strings.Join(strings.Fields(strings.Trim(s, ".!? \n\t")), " ")
-	for _, prefix := range []string{"we are using ", "we use ", "our cloud provider is ", "we are hosted on "} {
+	for _, prefix := range []string{"we are using ", "we use ", "our cloud provider is ", "we are hosted on ", "we have migrated to ", "we migrated to ", "we now use "} {
 		s = strings.TrimPrefix(s, prefix)
 	}
 	return s
@@ -362,14 +362,16 @@ type Breakdown struct {
 	Total         float64 `json:"total"`
 }
 type Match struct {
+	Prompt    string    `json:"prompt"`
 	Answer    Answer    `json:"answer"`
 	Score     Breakdown `json:"score"`
 	Uncertain bool      `json:"uncertain"`
 }
 type Retrieval struct {
-	ID      string  `json:"retrieval_id"`
-	Matches []Match `json:"matches"`
-	Context string  `json:"memory_context"`
+	SessionExamples []Example `json:"session_examples"`
+	ID              string    `json:"retrieval_id"`
+	Matches         []Match   `json:"matches"`
+	Context         string    `json:"memory_context"`
 }
 
 func Rank(c Config, s State, sim, context float64, now time.Time) Breakdown {
@@ -405,18 +407,27 @@ func (Rules) Classify(_ context.Context, message, interaction, answer string) (F
 	f := Feedback{Interaction: interaction, Answer: answer, Message: message, Type: "unrelated", Confidence: 1}
 	s := strings.ToLower(strings.TrimSpace(message))
 	switch {
-	case s == "yes" || s == "correct" || s == "yes, that's correct." || s == "that's correct":
+	case strings.TrimRight(s, ".!") == "yes" || strings.TrimRight(s, ".!") == "correct" || strings.TrimRight(s, ".!") == "yes, that's correct" || strings.TrimRight(s, ".!") == "that's correct":
 		f.Type = "acceptance"
 	case strings.HasPrefix(s, "that's incorrect.") || strings.HasPrefix(s, "that is incorrect.") || strings.HasPrefix(s, "correction:"):
 		f.Type = "explicit_correction"
-		f.Replacement = strings.TrimSpace(message[strings.Index(message, ":")+1:])
-		if i := strings.Index(message, "."); i >= 0 {
+		if strings.HasPrefix(s, "correction:") {
+			f.Replacement = strings.TrimSpace(message[len("correction:"):])
+		} else if i := strings.Index(message, "."); i >= 0 {
 			f.Replacement = strings.TrimSpace(message[i+1:])
 		}
 		f.Temporal = strings.Contains(s, "migrated") || strings.Contains(s, "now ")
 		if f.Replacement == "" {
 			f.Type = "disagreement"
 		}
+	case !strings.Contains(s, "?") && (strings.HasPrefix(s, "we now use ") || strings.HasPrefix(s, "we migrated to ") || strings.HasPrefix(s, "we have migrated to ")):
+		f.Type = "state_update"
+		f.Temporal = true
+		f.Replacement = strings.TrimSpace(message)
+	case !strings.Contains(s, "?") && strings.HasPrefix(s, "i now prefer "):
+		f.Type = "preference_update"
+		f.Temporal = true
+		f.Replacement = strings.TrimSpace(message)
 	case strings.HasPrefix(s, "that's wrong") || strings.HasPrefix(s, "i disagree"):
 		f.Type = "disagreement"
 		f.Confidence = .75
@@ -429,7 +440,7 @@ func (Rules) Classify(_ context.Context, message, interaction, answer string) (F
 		f.Type = "regenerate"
 	}
 	switch f.Type {
-	case "explicit_correction":
+	case "explicit_correction", "state_update", "preference_update":
 		f.CorrectionScope = "complete"
 		f.RecommendedAction = "supersede"
 	case "partial_correction":

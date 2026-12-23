@@ -130,19 +130,20 @@ func run(logger *slog.Logger) error {
 	go func() { done <- server.ListenAndServe() }()
 	select {
 	case err = <-done:
-		stop()
-		<-workerDone
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
 		}
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		err = server.Shutdown(shutdown)
-		<-workerDone
+		err = nil
 	}
+	stop()
+	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err = errors.Join(err, server.Shutdown(shutdown))
+	<-workerDone
 	return err
 }
+
 func admin(ctx context.Context, command string, c config) error {
 	url := os.Getenv("ADMIN_DATABASE_URL")
 	if url == "" {
@@ -174,6 +175,18 @@ func admin(ctx context.Context, command string, c config) error {
 				return err
 			}
 			if _, err = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES(1)`); err != nil {
+				return err
+			}
+		}
+		var ingestionApplied bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=2)`).Scan(&ingestionApplied); err != nil {
+			return err
+		}
+		if !ingestionApplied {
+			if _, err = tx.Exec(ctx, migrations.Ingestion); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES(2)`); err != nil {
 				return err
 			}
 		}

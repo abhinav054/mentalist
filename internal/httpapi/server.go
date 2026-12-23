@@ -16,19 +16,18 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 )
 
 type Backend interface {
-	Retrieve(context.Context, m.Principal, m.Request) (m.Retrieval, error)
-	Record(context.Context, m.Principal, m.Request) (map[string]string, error)
-	Feedback(context.Context, m.Principal, m.Feedback) (m.Answer, error)
-	Read(context.Context, m.Principal, string, string, string, int, int) (json.RawMessage, error)
+	Ingest(context.Context, m.Principal, m.IngestRequest) (m.IngestResult, error)
+	RetrieveMemories(context.Context, m.Principal, m.RetrieveRequest) (m.Retrieval, error)
 	HealthCheck(context.Context) error
+	Read(context.Context, m.Principal, string, string, string, int, int) (json.RawMessage, error)
 }
+
 type Server struct {
 	Store        Backend
 	Tokens       map[string]m.Principal
@@ -42,6 +41,8 @@ type Server struct {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/memory/ingest", s.serve)
+	mux.HandleFunc("POST /v1/memory/retrieve", s.serve)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second*3)
@@ -53,7 +54,6 @@ func (s *Server) Handler() http.Handler {
 		write(w, 200, map[string]string{"status": "ready"})
 	})
 	mux.HandleFunc("GET /metrics", s.metrics)
-	mux.HandleFunc("/v1/memory/", s.serve)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx, done := telemetry.Span(otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header)), "memory_http")
@@ -68,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 		s.Logger.Info("http_request", "request_id", trace, "method", r.Method, "trace_id", telemetry.TraceID(ctx), "duration_ms", time.Since(start).Milliseconds())
 	})
 }
+
 func (s *Server) principal(r *http.Request) (m.Principal, bool) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	h := sha256.Sum256([]byte(token))
@@ -126,120 +127,53 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	path := strings.TrimPrefix(r.URL.Path, "/v1/memory/")
-	if r.Method == http.MethodPost {
-		switch path {
-		case "retrieve", "interactions":
-			var req m.Request
-			if err := decode(w, r, &req); err != nil {
-				s.fail(w, err)
-				return
-			}
-			if key := r.Header.Get("Idempotency-Key"); key != "" {
-				if req.Key != "" && req.Key != key {
-					s.fail(w, errors.New("idempotency key mismatch"))
-					return
-				}
-				req.Key = key
-			}
-			if path == "retrieve" {
-				out, err := s.Store.Retrieve(ctx, p, req)
-				if err != nil {
-					s.fail(w, err)
-					return
-				}
-				write(w, 200, out)
-			} else {
-				out, err := s.Store.Record(ctx, p, req)
-				if err != nil {
-					s.fail(w, err)
-					return
-				}
-				write(w, 200, out)
-			}
-			return
-		case "feedback", "reinforce", "correct":
-			var f m.Feedback
-			if err := decode(w, r, &f); err != nil {
-				s.fail(w, err)
-				return
-			}
-			if key := r.Header.Get("Idempotency-Key"); key != "" {
-				if f.Key != "" && f.Key != key {
-					s.fail(w, errors.New("idempotency key mismatch"))
-					return
-				}
-				f.Key = key
-			}
-			if path == "reinforce" && f.Type != "acceptance" && f.Type != "supporting_evidence" {
-				s.fail(w, errors.New("reinforce requires explicit acceptance or supporting evidence"))
-				return
-			}
-			if path == "correct" && f.Type != "explicit_correction" && f.Type != "partial_correction" && f.Type != "state_update" && f.Type != "preference_update" && f.Type != "contradiction" && f.Type != "disagreement" {
-				s.fail(w, errors.New("correct requires correction feedback"))
-				return
-			}
-			out, err := s.Store.Feedback(ctx, p, f)
-			if err != nil {
-				s.fail(w, err)
-				return
-			}
-			write(w, 200, out)
+	if r.URL.Path == "/v1/memory/ingest" {
+		var input m.IngestRequest
+		if err := decode(w, r, &input); err != nil {
+			s.fail(w, err)
 			return
 		}
-		http.NotFound(w, r)
+		if err := idempotency(r, &input.Key); err != nil {
+			s.fail(w, err)
+			return
+		}
+		out, err := s.Store.Ingest(ctx, p, input)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		write(w, 200, out)
 		return
 	}
-	if r.Method != http.MethodGet {
-		w.WriteHeader(405)
+	var input m.RetrieveRequest
+	if err := decode(w, r, &input); err != nil {
+		s.fail(w, err)
 		return
 	}
-	parts := strings.Split(path, "/")
-	kind, id := path, ""
-	if len(parts) == 2 {
-		id = parts[1]
-		switch parts[0] {
-		case "groups":
-			kind = "group"
-		case "answers":
-			kind = "answer"
-		case "sessions":
-			kind = "session"
-		default:
-			http.NotFound(w, r)
-			return
-		}
+	if err := idempotency(r, &input.Key); err != nil {
+		s.fail(w, err)
+		return
 	}
-	if len(parts) == 3 {
-		id = parts[1]
-		if parts[0] == "groups" && parts[2] == "answers" {
-			kind = "group_answers"
-		} else if parts[0] == "answers" && parts[2] == "history" {
-			kind = "history"
-		} else {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	if id != "" {
-		if _, err := uuid.Parse(id); err != nil {
-			s.fail(w, errors.New("invalid UUID"))
-			return
-		}
-	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	session := r.URL.Query().Get("session_id")
-	if kind == "session" {
-		session = id
-	}
-	raw, err := s.Store.Read(ctx, p, session, kind, id, limit, offset)
+	out, err := s.Store.RetrieveMemories(ctx, p, input)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	write(w, 200, json.RawMessage(raw))
+	write(w, 200, out)
 }
+func idempotency(r *http.Request, key *string) error {
+	if header := r.Header.Get("Idempotency-Key"); header != "" {
+		if *key != "" && *key != header {
+			return errors.New("idempotency key mismatch")
+		}
+		*key = header
+	}
+	if *key == "" || len(*key) > 200 {
+		return errors.New("idempotency key required (maximum 200 characters)")
+	}
+	return nil
+}
+
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	if s.MetricsToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.MetricsToken)) != 1 {
 		w.WriteHeader(401)

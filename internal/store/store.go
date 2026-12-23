@@ -140,7 +140,7 @@ func session(ctx context.Context, tx pgx.Tx, p m.Principal, r m.Request) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m.ErrForbidden
 	}
-	if err == nil && conv != r.Conversation {
+	if err == nil && r.Conversation != "" && conv != r.Conversation {
 		return errors.New("session conversation mismatch")
 	}
 	return err
@@ -187,6 +187,9 @@ func newAnswer(ctx context.Context, tx pgx.Tx, p m.Principal, group, text, model
 	return a, err
 }
 func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[string]string, error) {
+	return s.record(ctx, p, r, false)
+}
+func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automatic bool) (map[string]string, error) {
 	ctx, done := telemetry.Span(ctx, "memory_record")
 	defer done()
 	if r.Key == "" || len(r.Key) > 200 || r.Prompt == "" || r.Response == "" || r.LLMModel == "" {
@@ -227,14 +230,33 @@ func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[str
 			return nil, m.ErrConflict
 		}
 		var group, aid string
-		err = tx.QueryRow(ctx, `SELECT e.answer_id,a.group_id FROM memory_answer_evidence e JOIN memory_answers a ON a.id=e.answer_id WHERE e.interaction_id=$1 AND e.kind='generated' AND a.model_id=(SELECT model_id FROM memory_interactions WHERE id=$1)`, existing).Scan(&aid, &group)
+		err = tx.QueryRow(ctx, `SELECT e.answer_id,a.group_id FROM memory_answer_evidence e JOIN memory_answers a ON a.id=e.answer_id WHERE e.interaction_id=$1 AND e.kind IN ('generated','feedback_turn') AND a.model_id=(SELECT model_id FROM memory_interactions WHERE id=$1)`, existing).Scan(&aid, &group)
 		return map[string]string{"interaction_id": existing, "group_id": group, "answer_id": aid}, err
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
+	if err = lock(ctx, tx, "session:"+p.Tenant+":"+r.Session); err != nil {
+		return nil, err
+	}
 	if err = session(ctx, tx, p, r); err != nil {
 		return nil, err
+	}
+	if r.Conversation == "" {
+		if err = tx.QueryRow(ctx, `SELECT conversation_id FROM memory_sessions WHERE id=$1`, r.Session).Scan(&r.Conversation); err != nil {
+			return nil, err
+		}
+	}
+	memoryInfluenced := false
+	// A matching retrieval in this session automatically marks the resulting response as memory-influenced.
+	if automatic && r.RetrievalID == "" {
+		var receipt string
+		err = tx.QueryRow(ctx, `SELECT id FROM memory_retrieval_logs WHERE session_id=$1 AND (prompt_fingerprint=$2 OR prompt_fingerprint=$3) AND created_at>COALESCE((SELECT max(created_at) FROM memory_interactions WHERE session_id=$1),'-infinity'::timestamptz) ORDER BY created_at DESC,id DESC LIMIT 1`, r.Session, hash(m.Canonical(r.Prompt)), hash(m.Canonical(""))).Scan(&receipt)
+		if err == nil {
+			r.RetrievalID = receipt
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
 	}
 	// Usage is accepted only from a prior authorized retrieval receipt.
 	if len(r.Retrieved) > 0 || r.RetrievalID != "" {
@@ -247,6 +269,7 @@ func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[str
 		if err = json.Unmarshal(raw, &ret); err != nil {
 			return nil, err
 		}
+		memoryInfluenced = ret.Context != ""
 		allowed := map[string]bool{}
 		for _, hit := range ret.Matches {
 			allowed[hit.Answer.ID] = true
@@ -263,6 +286,14 @@ func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[str
 			}
 		}
 	}
+	var detected *m.Feedback
+	var replacement []float32
+	if automatic {
+		detected, replacement, err = s.previousFeedback(ctx, tx, r)
+		if err != nil {
+			return nil, err
+		}
+	}
 	id := uuid.NewString()
 	if r.Retrieved == nil {
 		r.Retrieved = []string{}
@@ -273,9 +304,38 @@ func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[str
 	if len(r.Tools) == 0 {
 		r.Tools = json.RawMessage(`[]`)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO memory_interactions(id,tenant_id,user_id,agent_id,session_id,conversation_id,prompt,response,prompt_embedding,response_embedding,model_id,llm_model,context,tool_calls,retrieved_memory_ids,idempotency_key,request_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10::vector,$11,$12,$13,$14,$15,$16,$17)`, id, p.Tenant, p.User, p.Agent, r.Session, r.Conversation, r.Prompt, r.Response, vector(vs[0]), vector(vs[1]), s.Embed.ModelVersion(), r.LLMModel, r.Context, r.Tools, r.Retrieved, r.Key, requestHash)
+	_, err = tx.Exec(ctx, `INSERT INTO memory_interactions(id,tenant_id,user_id,agent_id,session_id,conversation_id,prompt,response,prompt_embedding,response_embedding,model_id,llm_model,context,tool_calls,retrieved_memory_ids,idempotency_key,request_hash,memory_influenced) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10::vector,$11,$12,$13,$14,$15,$16,$17,$18)`, id, p.Tenant, p.User, p.Agent, r.Session, r.Conversation, r.Prompt, r.Response, vector(vs[0]), vector(vs[1]), s.Embed.ModelVersion(), r.LLMModel, r.Context, r.Tools, r.Retrieved, r.Key, requestHash, memoryInfluenced)
 	if err != nil {
 		return nil, err
+	}
+	if detected != nil {
+		detected.Key = "auto:" + id
+		a, e := s.applyFeedbackTx(ctx, tx, p, *detected, id, replacement)
+		if e != nil {
+			return nil, e
+		}
+		if a.State.SupersededBy != "" {
+			a, e = answer(ctx, tx, a.State.SupersededBy, true)
+			if e != nil {
+				return nil, e
+			}
+		}
+		_, e = tx.Exec(ctx, `INSERT INTO memory_group_interactions(tenant_id,group_id,interaction_id) VALUES($1,$2,$3)`, p.Tenant, a.GroupID, id)
+		if e != nil {
+			return nil, e
+		}
+		_, e = tx.Exec(ctx, `INSERT INTO memory_answer_evidence(tenant_id,answer_id,interaction_id,kind) VALUES($1,$2,$3,'feedback_turn')`, p.Tenant, a.ID, id)
+		if e != nil {
+			return nil, e
+		}
+		_, e = tx.Exec(ctx, `UPDATE memory_groups SET interaction_count=interaction_count+1,updated_at=now(),accessed_at=now() WHERE id=$1`, a.GroupID)
+		if e != nil {
+			return nil, e
+		}
+		if e = tx.Commit(ctx); e != nil {
+			return nil, e
+		}
+		return map[string]string{"interaction_id": id, "group_id": a.GroupID, "answer_id": a.ID}, nil
 	}
 	semantic := r.Semantics.Key(r.Prompt)
 	if err = lock(ctx, tx, strings.Join([]string{p.Tenant, r.Scope, r.ScopeKey, s.Embed.ModelVersion(), semantic}, ":")); err != nil {
@@ -283,7 +343,7 @@ func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[str
 	}
 	var group string
 	var sim float64
-	err = tx.QueryRow(ctx, `SELECT id,1-(embedding <=> $6::vector) FROM memory_groups WHERE tenant_id=$1 AND scope=$2 AND scope_key=$3 AND model_id=$4 AND semantic_key=$5 FOR UPDATE`, p.Tenant, r.Scope, r.ScopeKey, s.Embed.ModelVersion(), semantic, vector(vs[0])).Scan(&group, &sim)
+	err = tx.QueryRow(ctx, `SELECT id,1-(embedding <=> $6::vector) FROM memory_groups WHERE tenant_id=$1 AND scope=$2 AND scope_key=$3 AND model_id=$4 AND semantic_key=$5`, p.Tenant, r.Scope, r.ScopeKey, s.Embed.ModelVersion(), semantic, vector(vs[0])).Scan(&group, &sim)
 	created := false
 	if errors.Is(err, pgx.ErrNoRows) {
 		created = true
@@ -350,7 +410,7 @@ func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[str
 		}
 		before := j(a.State)
 		f := m.Feedback{Type: "consistent", Session: r.Session, Interaction: id}
-		event, e := a.State.Apply(s.Config, f, time.Now().UTC(), len(r.Retrieved) > 0)
+		event, e := a.State.Apply(s.Config, f, time.Now().UTC(), memoryInfluenced || len(r.Retrieved) > 0)
 		if e != nil {
 			return nil, e
 		}
