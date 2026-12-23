@@ -1,0 +1,12 @@
+{"kind":"feedback","message":"Yes, that's correct.","expected_type":"acceptance"}
+{"kind":"feedback","message":"That's incorrect. We migrated to Azure.","expected_type":"explicit_correction"}
+{"kind":"feedback","message":"Partially incorrect: the region is Europe.","expected_type":"partial_correction"}
+{"kind":"feedback","message":"Why did you choose AWS?","expected_type":"clarification"}
+{"kind":"feedback","message":"What about database backups?","expected_type":"unrelated"}
+{"kind":"feedback","message":"I disagree with that answer.","expected_type":"disagreement"}
+{"kind":"feedback","message":"Regenerate the response.","expected_type":"regenerate"}
+{"kind":"feedback","message":"Please explain the network setup.","expected_type":"clarification"}
+{"kind":"grouping","left":"Which cloud provider do we use?","right":"What cloud provider do we use?","left_semantics":{"intent":"cloud-provider","entities":{"project":"billing"}},"right_semantics":{"intent":"cloud-provider","entities":{"project":"billing"}},"equivalent":true}
+{"kind":"grouping","left":"Deploy the billing app to Europe","right":"Deploy the billing app to America","left_semantics":{"intent":"deploy","constraints":{"region":"Europe"}},"right_semantics":{"intent":"deploy","constraints":{"region":"America"}},"equivalent":false}
+{"kind":"grouping","left":"Use AWS for production","right":"Do not use AWS for production","equivalent":false}
+{"kind":"grouping","left":"What is the backup schedule?","right":"What is the backup schedule?","equivalent":true}

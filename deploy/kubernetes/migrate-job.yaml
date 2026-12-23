@@ -1,0 +1,50 @@
+apiVersion: batch/v1
+kind: Job
+metadata: {name: mentalist-migrate}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532}
+      containers:
+        - name: migrate
+          image: mentalist:1.0.0
+          args: [migrate]
+          env:
+            - {name: MEMORY_CONFIG, value: /config/config.json}
+            - {name: DB_RUNTIME_ROLE, value: memory_app}
+            - name: ADMIN_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: memory-db-admin, key: url}}
+          volumeMounts: [{name: config, mountPath: /config, readOnly: true}]
+      volumes:
+        - name: config
+          secret: {secretName: memory-config}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: mentalist-prepare}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      containers:
+        - name: prepare
+          image: mentalist:1.0.0
+          args: [prepare]
+          env:
+            - {name: MEMORY_CONFIG, value: /config/config.json}
+            - {name: DB_RUNTIME_ROLE, value: memory_app}
+            - name: ADMIN_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: memory-db-admin, key: url}}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: models, mountPath: /models, readOnly: true}
+      volumes:
+        - name: config
+          secret: {secretName: memory-config}
+        - name: models
+          persistentVolumeClaim: {claimName: memory-models}
