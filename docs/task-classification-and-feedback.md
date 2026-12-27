@@ -22,9 +22,11 @@ It checks these signals in order:
 5. **A clear meaning match can reuse a task.** The best similarity score must be at least `0.72` and beat the next candidate by at least `0.08`.
 6. **If there is no clear match, create a new task.** The system avoids forcing an uncertain message into an existing task.
 
-`newTaskCue` in `task_classifier.go` is the phrase pattern used for step 1. It recognizes specific wording; it is not a general language model.
+[`newTaskCue`](../internal/memory/task_classifier.go) is the phrase pattern used for step 1. It recognizes specific wording; it is not a general language model.
 
 If retrieval already selected a task for this exact message, its saved receipt keeps that task choice during later processing. This matters when messages are processed after a delay.
+
+Read the code: [`SelectTask`](../internal/memory/task_identity.go) applies the selection order, [`DetectTask` and `sharedTaskWords`](../internal/memory/task_classifier.go) check wording, and [`resolveTask`](../internal/store/tasks.go) loads candidate tasks and honors saved retrieval receipts.
 
 ## 2. Choosing the earlier answer
 
@@ -33,6 +35,8 @@ After choosing the task, the system loads up to 32 recent answer-linked turns fr
 It normally starts with the latest answer. Named references and clear meaning matches can point to an older answer in the selected task. A bare phrase such as “fix it” stays with the latest output unless there is enough specific wording to identify another one.
 
 This boundary prevents feedback on one task from lowering an answer from another task.
+
+Read the code: [`previousFeedback`](../internal/store/ingest.go) loads earlier turns from the chosen task, and [`Rules.ClassifyConversation`](../internal/memory/task_classifier.go) selects the answer to target.
 
 ## 3. Understanding the feedback
 
@@ -51,6 +55,8 @@ The system first checks English phrase rules. Corrections are checked before pos
 
 A repair request is not a complete replacement answer. Even “Correction: add validation” is treated as a partial correction because it asks for work rather than supplying the finished answer.
 
+Read the code: [`feedbackRules`, `Rules.Classify`, and `setFeedbackAction`](../internal/memory/classifier.go) define the phrase rules and feedback actions.
+
 ## 4. Using meaning when the wording is unclear
 
 The default semantic classifier also compares messages by meaning. An embedding is a list of numbers that lets the system compare text this way.
@@ -62,6 +68,8 @@ The best example must score at least `0.82` and beat the opposite category by at
 This step can recognize an indirect repair request as a partial correction. It cannot invent a replacement fact. Questions, hypothetical problems, and verification requests are blocked from becoming corrections through example matching.
 
 These scores are decision thresholds, not measured accuracy percentages.
+
+Read the code: [`SemanticClassifier.ClassifyConversation`](../internal/memory/semantic_classifier.go) applies example matching and its safeguards. The [example collection](../internal/memory/feedbackdata/examples.json) is produced by the [example generator](../scripts/generate_feedback_examples.py).
 
 ## 5. Applying the feedback loop
 
@@ -78,6 +86,8 @@ For a complete correction, replacement requires enough classification confidence
 
 For acceptance and corrective turns, the agent's new response is stored with the turn but is not learned as a separate generated answer. The user's words supply the feedback; the agent's response does not count as user approval or a user-supplied correction.
 
+Read the code: [`Ingest`](../internal/store/ingest.go) submits the turn; [`enqueueTurn` and `DrainIngest`](../internal/store/async_ingest.go) queue and process it; [`record`](../internal/store/store.go) saves the turn and task membership; [`applyFeedbackTx`](../internal/store/feedback.go) updates the affected answer; and [`Retrieve`](../internal/store/retrieve.go) uses stored answers for future retrieval.
+
 ## 6. When the user gives no feedback
 
 An ordinary stored answer gets a delayed check after the configured feedback window. If no feedback was recorded for that turn, the system may add a small amount of positive evidence. Silence is treated as a weak signal, not proof that the answer was right.
@@ -87,6 +97,8 @@ The worker waits for queued turns in that session to finish first, so a waiting 
 Repeated silence gives smaller rewards. Positive evidence is capped per session and time window. If an answer used retrieved memory, its positive reward is reduced to one tenth. Repeated generated answers can also supply weak consistency evidence, but repetition alone cannot establish correctness.
 
 The loop changes stored memories, scores, and answer status. It does not retrain the embedding model or automatically add user messages to the fixed example collection.
+
+Read the code: [`Drain`, `reverse`, and `Worker`](../internal/store/feedback.go) handle delayed checks and reversal of earlier rewards. [`State.Apply` and `Rank`](../internal/memory/types.go) define evidence limits, scoring, and retrieval ranking.
 
 ## Where to read the code
 
