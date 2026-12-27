@@ -19,8 +19,9 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println("Stored interaction:", result.InteractionID)
+		fmt.Println("Queued turn:", result.InteractionID)
 	}
+	// Raw session examples are available now; learned memory appears after worker processing.
 	memories, err := client.Retrieve(ctx, sdk.RetrieveRequest{Key: uuid.NewString(), Session: session, Prompt: "What cloud platform do we use?"})
 	if err != nil {
 		log.Fatal(err)

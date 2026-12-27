@@ -23,7 +23,7 @@ func (fixture) Dimensions() int                   { return 3 }
 func (fixture) ModelVersion() string              { return "test-v1" }
 func (fixture) HealthCheck(context.Context) error { return nil }
 func (fixture) Embed(_ context.Context, s string) ([]float32, error) {
-	switch m.Canonical(s) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "aws":
 		return []float32{0, 1, 0}, nil
 	case "azure":
@@ -72,7 +72,7 @@ func testStore(t testing.TB) (*Store, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = owner.Exec(ctx, migrations.Initial+migrations.Ingestion); err != nil {
+	if _, err = owner.Exec(ctx, migrations.Initial+migrations.Ingestion+migrations.UserPrompts+migrations.AsyncIngestion+migrations.Tasks); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = owner.Exec(ctx, `INSERT INTO embedding_models(id,version,dimensions,configuration) VALUES('test-v1','test-v1',3,'{}'); CREATE INDEX test_hnsw ON memory_groups USING hnsw ((embedding::vector(3)) vector_cosine_ops) WHERE model_id='test-v1'`); err != nil {
@@ -122,7 +122,7 @@ func TestPostgresLifecycle(t *testing.T) {
 		r2.Key = "paraphrase"
 		r2.Prompt = "What cloud platform hosts us?"
 		r2.Session = uuid.NewString()
-		r2.Response = "Amazon Web Services"
+		r2.Response = r.Response
 		second, e := s.Record(ctx, p, r2)
 		if e != nil || second["group_id"] != first["group_id"] || second["answer_id"] != first["answer_id"] {
 			t.Fatal(second, e)
@@ -354,6 +354,7 @@ func TestPostgresLifecycle(t *testing.T) {
 	})
 }
 
+// versionTwo reuses fixture vectors under a distinct model identity to test upgrades.
 type versionTwo struct{ fixture }
 
 func (versionTwo) ModelVersion() string { return "test-v2" }

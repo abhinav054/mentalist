@@ -21,21 +21,35 @@ import (
 	"time"
 )
 
+// Backend provides the consumer lifecycle and operational queries used by the HTTP transport.
 type Backend interface {
+	// Ingest durably queues a bot response and acknowledges it before inference.
 	Ingest(context.Context, m.Principal, m.IngestRequest) (m.IngestResult, error)
+	// RetrieveMemories returns memories and durably queues the user prompt for background recording.
 	RetrieveMemories(context.Context, m.Principal, m.RetrieveRequest) (m.Retrieval, error)
+	// HealthCheck verifies database and embedding-provider readiness.
 	HealthCheck(context.Context) error
+	// Read supplies internal authorized statistics for metrics; it is not an inspection HTTP endpoint.
 	Read(context.Context, m.Principal, string, string, string, int, int) (json.RawMessage, error)
 }
 
+// Server serves the two memory APIs plus health, readiness, and protected metrics.
 type Server struct {
-	Store        Backend
-	Tokens       map[string]m.Principal
-	Logger       *slog.Logger
-	Requests     atomic.Uint64
-	Failures     atomic.Uint64
-	Denied       atomic.Uint64
-	Latency      atomic.Uint64
+	// Store implements memory operations and operational reads.
+	Store Backend
+	// Tokens maps bearer secrets to server-trusted principals; configure before serving.
+	Tokens map[string]m.Principal
+	// Logger records operational request metadata without raw prompts or responses.
+	Logger *slog.Logger
+	// Requests counts requests through the handler, including operational and unknown routes.
+	Requests atomic.Uint64
+	// Failures counts errors processed by fail, rather than every non-2xx HTTP response.
+	Failures atomic.Uint64
+	// Denied counts tracked bearer-authentication failures and recognized access denials.
+	Denied atomic.Uint64
+	// Latency accumulates handler durations in nanoseconds.
+	Latency atomic.Uint64
+	// MetricsToken is the separate bearer secret required by GET /metrics.
 	MetricsToken string
 }
 
@@ -142,7 +156,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, err)
 			return
 		}
-		write(w, 200, out)
+		write(w, http.StatusAccepted, out)
 		return
 	}
 	var input m.RetrieveRequest

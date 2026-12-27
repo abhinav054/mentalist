@@ -71,17 +71,25 @@ func WriteQuality(w io.Writer) {
 		return
 	}
 	defer file.Close()
+	// report is the bounded JSON quality summary produced by the evaluation command.
 	var report struct {
-		FeedbackTotal   int `json:"feedback_total"`
+		// FeedbackTotal counts labeled feedback cases evaluated.
+		FeedbackTotal int `json:"feedback_total"`
+		// FeedbackCorrect counts feedback cases whose predicted type matched the label.
 		FeedbackCorrect int `json:"feedback_correct"`
-		GroupingTotal   int `json:"grouping_total"`
+		// GroupingTotal counts labeled prompt-equivalence cases evaluated.
+		GroupingTotal int `json:"grouping_total"`
+		// GroupingCorrect counts grouping decisions that matched their labels.
 		GroupingCorrect int `json:"grouping_correct"`
 	}
 	if json.NewDecoder(io.LimitReader(file, 4096)).Decode(&report) != nil {
 		return
 	}
 	for _, item := range []struct {
-		name           string
+		// name selects the Prometheus metric suffix for this evaluated task.
+		name string
+		// correct is the number of predictions agreeing with ground truth.
+		// total is the number of labeled predictions for this task.
 		correct, total int
 	}{{"feedback_classification", report.FeedbackCorrect, report.FeedbackTotal}, {"semantic_grouping", report.GroupingCorrect, report.GroupingTotal}} {
 		if item.total > 0 && item.correct >= 0 && item.correct <= item.total {

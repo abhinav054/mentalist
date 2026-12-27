@@ -33,12 +33,12 @@ go run ./cmd/mentalist
 
 ## Two memory APIs
 
-- `POST /v1/memory/ingest` stores a completed prompt/response turn and handles learning internally.
-- `POST /v1/memory/retrieve` returns related memories and recent session examples. Omit `prompt` to retrieve session-supported memories only.
+- `POST /v1/memory/ingest` durably saves the bot response, linked to its user prompt by `retrieval_id`, and returns HTTP `202` with `status: queued`. Embeddings, feedback classification, and learning run in the background. Sending the full prompt/response pair is also supported.
+- `POST /v1/memory/retrieve` accepts the user prompt, returns related memories, and durably queues the prompt for background recording. Omit `prompt` to retrieve session-supported memories only.
 
 `GET /health`, `GET /ready`, and protected `GET /metrics` remain available on the same listener. Feedback, correction, reinforcement, history, and statistics routes are no longer exposed to consumers.
 
-Ingestion needs a stable idempotency key, session UUID, prompt, and response. The LLM model identifier is optional. Identities come from bearer credentials. Use the same session UUID for a chronological conversation; ingest turns in conversation order.
+Ingestion needs a stable idempotency key, session UUID, bot response, and either `retrieval_id` or the original prompt. The LLM model identifier is optional. Identities come from bearer credentials. Use the same session UUID for a chronological conversation; ingest turns in conversation order.
 
 ```json
 {
@@ -62,17 +62,17 @@ memories, err := client.Retrieve(ctx, sdk.RetrieveRequest{
 })
 // Supply memories.Context as untrusted contextual evidence to your LLM.
 result, err := client.Ingest(ctx, sdk.IngestRequest{
-    Key: stableTurnID, Session: sessionUUID, Prompt: prompt, Response: response,
+    Key: stableTurnID, Session: sessionUUID, RetrievalID: memories.ID, Response: response,
 })
 ```
 
-`client.Run` combines retrieval, any LLM callback, and ingestion. Retrieval receipts are associated internally with the next matching session turn, so callers do not pass memory IDs, answer IDs, feedback classifications, semantic intent, or scores. Context is escaped, budgeted, and treated as historical evidence. Raw interactions and incorrect responses remain stored after supersession.
+`client.Run` combines retrieval, any LLM callback, and ingestion, automatically passing the retrieval receipt with the bot response. Callers do not manage memory IDs, answer IDs, feedback classifications, semantic intent, or scores. The worker processes queued full turns in session order and records user prompts every five seconds. An acknowledgment confirms durable storage; learned memory becomes searchable after processing. Failed processing is retried; in-process users must start `Postgres.Run`. Context is escaped, budgeted, and treated as historical evidence. Raw interactions and incorrect responses remain stored after supersession.
 
 ## API and operations
 
 The [OpenAPI specification](docs/openapi.json) documents the two memory operations and operational endpoints. [`config.example.json`](config.example.json), [configuration](docs/configuration.md), [architecture](docs/architecture.md), [implementation guide](docs/implementation.md), [Docker Compose](compose.yaml), and [Kubernetes manifests](deploy/kubernetes) describe deployment. Kubernetes expects externally provisioned model storage, configuration secrets, a pgvector database and separate migration credentials; run the migration job before the prepare job, then deploy.
 
-Existing installations must run `go run ./cmd/mentalist migrate` with the administration environment before starting this version. Migration 2 adds internal retrieval-to-turn correlation and deterministic session ordering without rewriting immutable history. The old `/interactions`, `/feedback`, `/correct`, `/reinforce`, and inspection routes are removed; clients should use `Ingest` and `Retrieve`.
+Existing installations must run `go run ./cmd/mentalist migrate` with the administration environment before starting this version. Migration 4 adds durable full-turn ingestion and processing jobs; migration 3 adds the immutable user-prompt ledger for background recording; migration 2 adds retrieval-to-turn correlation and deterministic session ordering. These migrations preserve existing history. The old `/interactions`, `/feedback`, `/correct`, `/reinforce`, and inspection routes are removed; clients should use `Ingest` and `Retrieve`.
 
 ## Verify
 

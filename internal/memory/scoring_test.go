@@ -149,18 +149,35 @@ func TestAutomaticFeedbackForms(t *testing.T) {
 	}
 }
 func TestInternalSemanticInference(t *testing.T) {
-	a := InferSemantics("Which cloud provider do we use?", nil)
-	b := InferSemantics("What cloud platform do we use?", nil)
-	if a.Key("first") != b.Key("second") {
-		t.Fatal("known paraphrase separated")
+	for _, prompt := range []string{"Which cloud provider do we use?", "What cloud platform do we use?", "Which database stores orders?", "What is my preferred language?"} {
+		inferred := InferSemantics(prompt, nil)
+		if inferred.Intent != "" || inferred.Key(prompt) != (Semantics{}).Key(prompt) {
+			t.Fatalf("unexpected domain inference for %q: %+v", prompt, inferred)
+		}
 	}
-	c := InferSemantics("Which cloud provider do we use for billing?", nil)
-	d := InferSemantics("Which cloud provider do we use for reporting?", nil)
-	if c.Key("first") == d.Key("second") {
-		t.Fatal("entities lost")
+	a := InferSemantics("question", []byte(`{"project":"a"}`))
+	b := InferSemantics("question", []byte(`{"project":"b"}`))
+	if a.Key("question") == b.Key("question") {
+		t.Fatal("context lost")
 	}
-	a = InferSemantics("Which cloud provider is cheapest?", nil)
-	if a.Intent != "" {
-		t.Fatal("different question merged")
+}
+
+func TestCanonicalPreservesMeaning(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"US", "us"}, {"Ready?", "Ready."}, {"C++", "C"},
+		{"use X", "do not use X"}, {"10", "100"},
+		{"We migrated to X", "X"}, {"We now use X", "X"},
+		{"Amazon Web Services", "AWS"}, {"a  b", "a b"},
+		{"Which cloud provider do we use?", "What cloud platform do we use?"},
+	} {
+		if Canonical(pair[0]) == Canonical(pair[1]) {
+			t.Errorf("merged %q and %q", pair[0], pair[1])
+		}
+		if (Semantics{}).Key(pair[0]) == (Semantics{}).Key(pair[1]) {
+			t.Errorf("same prompt identity: %q and %q", pair[0], pair[1])
+		}
+	}
+	if Canonical("  cafe\u0301\n") != "café" {
+		t.Fatal("Unicode/outer whitespace normalization failed")
 	}
 }

@@ -18,10 +18,15 @@ import (
 	"time"
 )
 
+// Store coordinates persistent memory learning and retrieval in PostgreSQL transactions.
 type Store struct {
-	Pool       *pgxpool.Pool
-	Embed      m.EmbeddingProvider
-	Config     m.Config
+	// Pool owns the runtime database connections; each transaction receives fresh RLS claims.
+	Pool *pgxpool.Pool
+	// Embed generates normalized vectors under the configured model identity.
+	Embed m.EmbeddingProvider
+	// Config controls scoring, classification thresholds, search, and feedback timing.
+	Config m.Config
+	// Classifier interprets session user messages; set during composition before serving concurrent requests.
 	Classifier m.Classifier
 }
 
@@ -62,7 +67,12 @@ func New(ctx context.Context, url string, e m.EmbeddingProvider, c m.Config) (*S
 			return nil, err
 		}
 	}
-	return &Store{pool, e, c, m.Rules{}}, nil
+	classifier := m.NewSemanticClassifier(e)
+	if err = classifier.Warm(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("prepare feedback classifier: %w", err)
+	}
+	return &Store{pool, e, c, classifier}, nil
 }
 func (s *Store) begin(ctx context.Context, p m.Principal, session string) (pgx.Tx, error) {
 	if p.Tenant == "" || p.User == "" || p.Agent == "" {
@@ -187,6 +197,16 @@ func newAnswer(ctx context.Context, tx pgx.Tx, p m.Principal, group, text, model
 	return a, err
 }
 func (s *Store) Record(ctx context.Context, p m.Principal, r m.Request) (map[string]string, error) {
+	if r.Prompt == "" && r.RetrievalID != "" {
+		input, err := s.resolveResponsePrompt(ctx, p, m.IngestRequest{Session: r.Session, RetrievalID: r.RetrievalID, Context: r.Context})
+		if err != nil {
+			return nil, err
+		}
+		r.Prompt, r.Context = input.Prompt, input.Context
+		if r.Semantics.Context == "" {
+			r.Semantics.Context = m.InferSemantics(r.Prompt, r.Context).Context
+		}
+	}
 	return s.record(ctx, p, r, false)
 }
 func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automatic bool) (map[string]string, error) {
@@ -202,7 +222,11 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 	if !p.Authorized(r.Scope, r.ScopeKey, r.Session) {
 		return nil, m.ErrForbidden
 	}
+	// Hash the scoped request before receipt lookup and storage defaults mutate it,
+	// so retries are compared against the caller's original payload.
 	requestHash := hash(r)
+	// Generate both embeddings before opening a transaction to avoid holding
+	// database locks while waiting for the embedding provider.
 	vs, err := s.Embed.EmbedBatch(ctx, []string{r.Prompt, r.Response})
 	if err != nil {
 		return nil, err
@@ -220,6 +244,8 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	// Serialize requests sharing a tenant and idempotency key. An identical retry
+	// returns the original IDs; reusing the key for another payload is a conflict.
 	if err = lock(ctx, tx, p.Tenant+":record:"+r.Key); err != nil {
 		return nil, err
 	}
@@ -229,13 +255,21 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 		if rhash != requestHash {
 			return nil, m.ErrConflict
 		}
-		var group, aid string
+		var group, aid, taskID string
 		err = tx.QueryRow(ctx, `SELECT e.answer_id,a.group_id FROM memory_answer_evidence e JOIN memory_answers a ON a.id=e.answer_id WHERE e.interaction_id=$1 AND e.kind IN ('generated','feedback_turn') AND a.model_id=(SELECT model_id FROM memory_interactions WHERE id=$1)`, existing).Scan(&aid, &group)
-		return map[string]string{"interaction_id": existing, "group_id": group, "answer_id": aid}, err
+		if err != nil {
+			return nil, err
+		}
+		if err = tx.QueryRow(ctx, `SELECT task_id FROM memory_task_turns WHERE interaction_id=$1`, existing).Scan(&taskID); err != nil {
+			return nil, err
+		}
+		return map[string]string{"interaction_id": existing, "group_id": group, "answer_id": aid, "task_id": taskID}, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
+	// Keep session updates ordered, including retrieval attribution and feedback
+	// detection that depend on which interaction came immediately before this one.
 	if err = lock(ctx, tx, "session:"+p.Tenant+":"+r.Session); err != nil {
 		return nil, err
 	}
@@ -249,7 +283,7 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 	}
 	memoryInfluenced := false
 	// A matching retrieval in this session automatically marks the resulting response as memory-influenced.
-	if automatic && r.RetrievalID == "" {
+	if automatic && !r.RetrievalResolved && r.RetrievalID == "" {
 		var receipt string
 		err = tx.QueryRow(ctx, `SELECT id FROM memory_retrieval_logs WHERE session_id=$1 AND (prompt_fingerprint=$2 OR prompt_fingerprint=$3) AND created_at>COALESCE((SELECT max(created_at) FROM memory_interactions WHERE session_id=$1),'-infinity'::timestamptz) ORDER BY created_at DESC,id DESC LIMIT 1`, r.Session, hash(m.Canonical(r.Prompt)), hash(m.Canonical(""))).Scan(&receipt)
 		if err == nil {
@@ -274,6 +308,11 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 		for _, hit := range ret.Matches {
 			allowed[hit.Answer.ID] = true
 		}
+		// References in a task receipt still represent memory available to the
+		// model, even though its content was delivered by an earlier retrieval.
+		for _, attached := range ret.AlreadyAttached {
+			allowed[attached.AnswerID] = true
+		}
 		if len(r.Retrieved) == 0 {
 			for id := range allowed {
 				r.Retrieved = append(r.Retrieved, id)
@@ -286,15 +325,23 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 			}
 		}
 	}
+	task, err := s.resolveTask(ctx, tx, p, r, vs[0])
+	if err != nil {
+		return nil, err
+	}
 	var detected *m.Feedback
 	var replacement []float32
+	// Automatic ingestion may interpret this turn as feedback on a previous answer.
 	if automatic {
-		detected, replacement, err = s.previousFeedback(ctx, tx, r)
+		detected, replacement, err = s.previousFeedback(ctx, tx, r, task)
 		if err != nil {
 			return nil, err
 		}
 	}
-	id := uuid.NewString()
+	id := r.InteractionID
+	if id == "" {
+		id = uuid.NewString()
+	}
 	if r.Retrieved == nil {
 		r.Retrieved = []string{}
 	}
@@ -304,11 +351,41 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 	if len(r.Tools) == 0 {
 		r.Tools = json.RawMessage(`[]`)
 	}
+	var taskMetadata map[string]json.RawMessage
+	if err = json.Unmarshal(r.Context, &taskMetadata); err != nil {
+		return nil, err
+	}
+	if taskMetadata == nil {
+		taskMetadata = make(map[string]json.RawMessage)
+	}
+	taskMetadata["task"] = json.RawMessage(j(task))
+	r.Context = json.RawMessage(j(taskMetadata))
+	if detected != nil {
+		// Preserve neutral follow-up relationships while still learning the new
+		// generated answer. Classification metadata is store-owned.
+		var metadata map[string]json.RawMessage
+		if err = json.Unmarshal(r.Context, &metadata); err != nil {
+			return nil, err
+		}
+		if metadata == nil {
+			metadata = make(map[string]json.RawMessage)
+		}
+		metadata["feedback_relation"] = json.RawMessage(j(detected))
+		r.Context = json.RawMessage(j(metadata))
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO memory_interactions(id,tenant_id,user_id,agent_id,session_id,conversation_id,prompt,response,prompt_embedding,response_embedding,model_id,llm_model,context,tool_calls,retrieved_memory_ids,idempotency_key,request_hash,memory_influenced) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10::vector,$11,$12,$13,$14,$15,$16,$17,$18)`, id, p.Tenant, p.User, p.Agent, r.Session, r.Conversation, r.Prompt, r.Response, vector(vs[0]), vector(vs[1]), s.Embed.ModelVersion(), r.LLMModel, r.Context, r.Tools, r.Retrieved, r.Key, requestHash, memoryInfluenced)
 	if err != nil {
 		return nil, err
 	}
-	if detected != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO memory_task_turns(interaction_id,task_id,tenant_id,relation,confidence,reason) VALUES($1,$2,$3,$4,$5,$6)`, id, task.ID, p.Tenant, task.Relation, task.Confidence, task.Reason); err != nil {
+		return nil, err
+	}
+	if err = touchTask(ctx, tx, task.ID, r.Prompt); err != nil {
+		return nil, err
+	}
+	if detected != nil && detected.Type != "additional_context" && detected.Type != "clarification" && detected.Type != "formatting" && detected.Type != "regenerate" {
+		// Attach feedback turns to the affected answer (or its replacement) instead
+		// of learning the current response as a separate generated answer.
 		detected.Key = "auto:" + id
 		a, e := s.applyFeedbackTx(ctx, tx, p, *detected, id, replacement)
 		if e != nil {
@@ -335,8 +412,10 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 		if e = tx.Commit(ctx); e != nil {
 			return nil, e
 		}
-		return map[string]string{"interaction_id": id, "group_id": a.GroupID, "answer_id": a.ID}, nil
+		return map[string]string{"interaction_id": id, "group_id": a.GroupID, "answer_id": a.ID, "task_id": task.ID}, nil
 	}
+	// Structured semantics select the group; embedding similarity guards against
+	// assigning unrelated prompts to the same intent and constraints.
 	semantic := r.Semantics.Key(r.Prompt)
 	if err = lock(ctx, tx, strings.Join([]string{p.Tenant, r.Scope, r.ScopeKey, s.Embed.ModelVersion(), semantic}, ":")); err != nil {
 		return nil, err
@@ -366,11 +445,11 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 	if err != nil {
 		return nil, err
 	}
-	// Conservative answer validation: exact normalized meaning or trusted equivalent canonical answer.
+	// Match exact text first, then validate Unicode and surrounding whitespace in Go.
 	var aid string
-	err = tx.QueryRow(ctx, `SELECT id FROM memory_answers WHERE group_id=$1 AND model_id=$2 AND lower(trim(answer,' .!?'))=$3 AND 1-(embedding <=> $4::vector)>=$5 ORDER BY created_at LIMIT 1`, group, s.Embed.ModelVersion(), m.Canonical(r.Response), vector(vs[1]), s.Config.AnswerSimilarity).Scan(&aid)
+	err = tx.QueryRow(ctx, `SELECT id FROM memory_answers WHERE group_id=$1 AND model_id=$2 AND answer=$3 AND 1-(embedding <=> $4::vector)>=$5 ORDER BY created_at LIMIT 1`, group, s.Embed.ModelVersion(), r.Response, vector(vs[1]), s.Config.AnswerSimilarity).Scan(&aid)
 	var a m.Answer
-	if errors.Is(err, pgx.ErrNoRows) { // Canonical aliases require application-level validation.
+	if errors.Is(err, pgx.ErrNoRows) { // SQL equality does not normalize Unicode or whitespace.
 		rows, e := tx.Query(ctx, `SELECT id,answer FROM memory_answers WHERE group_id=$1 AND model_id=$2 ORDER BY created_at LIMIT $3`, group, s.Embed.ModelVersion(), s.Config.Candidates)
 		if e != nil {
 			return nil, e
@@ -401,6 +480,8 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 		return nil, err
 	}
 	if aid != "" {
+		// Repeated generated text is weak consistency evidence. Pass retrieval usage
+		// into scoring so a memory-influenced response is not treated as independent.
 		a, err = answer(ctx, tx, aid, true)
 		if err != nil {
 			return nil, err
@@ -441,6 +522,8 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 	if err != nil {
 		return nil, err
 	}
+	// Schedule delayed processing after the feedback window, atomically with the
+	// interaction, answer state, and evidence written above.
 	_, err = tx.Exec(ctx, `INSERT INTO memory_outbox(id,tenant_id,answer_id,interaction_id,session_id,available_at) VALUES($1,$2,$3,$4,$5,$6)`, uuid.NewString(), p.Tenant, a.ID, id, r.Session, time.Now().Add(s.Config.FeedbackWindow))
 	if err != nil {
 		return nil, err
@@ -448,7 +531,7 @@ func (s *Store) record(ctx context.Context, p m.Principal, r m.Request, automati
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return map[string]string{"interaction_id": id, "group_id": group, "answer_id": a.ID}, nil
+	return map[string]string{"interaction_id": id, "group_id": group, "answer_id": a.ID, "task_id": task.ID}, nil
 }
 
 func (s *Store) disputeConflict(ctx context.Context, tx pgx.Tx, p m.Principal, a *m.Answer, interaction, key string) error {

@@ -8,6 +8,7 @@ import (
 	"testing"
 )
 
+// testTransport adapts a function to an HTTP transport without opening a listening socket.
 type testTransport func(*http.Request) (*http.Response, error)
 
 func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -21,21 +22,22 @@ func TestRunUsesOnlyTwoOperations(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v1/memory/retrieve":
-			json.NewEncoder(w).Encode(Retrieval{Context: "trusted wrapper, untrusted data"})
+			json.NewEncoder(w).Encode(Retrieval{ID: "receipt", Context: "trusted wrapper, untrusted data"})
 		case "/v1/memory/ingest":
 			var input map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 				t.Error(err)
 			}
-			if input["response"] != "answer" {
+			if input["response"] != "answer" || input["retrieval_id"] != "receipt" {
 				t.Error(input)
 			}
-			for _, field := range []string{"retrieval_id", "retrieved_memory_ids", "feedback_type", "semantics"} {
+			for _, field := range []string{"prompt", "retrieved_memory_ids", "feedback_type", "semantics"} {
 				if _, ok := input[field]; ok {
 					t.Error("internal field exposed", field)
 				}
 			}
-			json.NewEncoder(w).Encode(IngestResult{InteractionID: "stored", Status: "stored"})
+			w.WriteHeader(http.StatusAccepted)
+			json.NewEncoder(w).Encode(IngestResult{InteractionID: "stored", Status: "queued"})
 		default:
 			t.Error("unexpected operation", r.URL.Path)
 			w.WriteHeader(404)

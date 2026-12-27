@@ -89,6 +89,11 @@ func (s *Store) Feedback(ctx context.Context, p m.Principal, f m.Feedback) (m.An
 	if err != nil {
 		return empty, err
 	}
+	// Explicit feedback inherits its validated target's task identity.
+	_, err = tx.Exec(ctx, `INSERT INTO memory_task_turns(interaction_id,task_id,tenant_id,relation,confidence,reason) SELECT $1,task_id,$2,'same_task',1,'explicit feedback target' FROM memory_task_turns WHERE interaction_id=$3`, correctionID, p.Tenant, f.Interaction)
+	if err != nil {
+		return empty, err
+	}
 	a, err := s.applyFeedbackTx(ctx, tx, p, f, correctionID, replacement)
 	if err != nil {
 		return empty, err
@@ -263,11 +268,32 @@ func (s *Store) Drain(ctx context.Context, p m.Principal, sessionID string) (int
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	// A queued correction must be processed before absence of feedback can be
+	// interpreted as implicit acceptance for an earlier answer in this session.
+	if err = lock(ctx, tx, "session:"+p.Tenant+":"+sessionID); err != nil {
+		return 0, err
+	}
+	var pending bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_ingest_turns t JOIN memory_ingest_jobs j ON j.turn_id=t.id WHERE t.session_id=$1 AND j.processed_at IS NULL)`, sessionID).Scan(&pending); err != nil {
+		return 0, err
+	}
+	if pending {
+		return 0, nil
+	}
 	rows, err := tx.Query(ctx, `SELECT o.id,o.answer_id,o.interaction_id,o.session_id,a.group_id FROM memory_outbox o JOIN memory_answers a ON a.id=o.answer_id WHERE o.processed_at IS NULL AND o.available_at<=now() AND o.session_id=$1 ORDER BY o.available_at LIMIT 50`, sessionID)
 	if err != nil {
 		return 0, err
 	}
-	type job struct{ id, answer, interaction, session, group string }
+
+	// job identifies a due implicit-feedback item and the resources needed to process it.
+	type job struct {
+		// id is the outbox UUID used for claiming and idempotent event keys.
+		// answer is the answer-variant UUID receiving implicit evidence.
+		// interaction is the original turn UUID whose feedback window elapsed.
+		// session is the owner session UUID used for caps and authorization.
+		// group is the semantic-group UUID used to acquire locks in stable order.
+		id, answer, interaction, session, group string
+	}
 	jobs := []job{}
 	for rows.Next() {
 		var job job
@@ -365,6 +391,19 @@ func (s *Store) Worker(ctx context.Context, principals []m.Principal, onError fu
 			return
 		case <-ticker.C:
 			for _, p := range principals {
+				if _, err := s.DrainUserPrompts(ctx, p); err != nil {
+					onError(fmt.Errorf("user prompt recording: %w", err))
+				}
+				pendingSessions, err := s.PendingTurnSessions(ctx, p)
+				if err != nil {
+					onError(fmt.Errorf("pending turns: %w", err))
+				} else {
+					for _, id := range pendingSessions {
+						if _, err = s.DrainIngest(ctx, p, id); err != nil {
+							onError(fmt.Errorf("turn processing: %w", err))
+						}
+					}
+				}
 				sessions, err := s.SessionIDs(ctx, p)
 				if err != nil {
 					onError(err)

@@ -94,11 +94,11 @@ Unknown or unrelated follow-ups continue through ordinary ingestion without down
 
 Vector similarity supplies relevance, not a proof that two prompts mean the same thing. Group identity also requires matching scope, scope key, embedding model, and a fixed-size semantic key.
 
-The internal extractor recognizes a narrow set of equivalent cloud-provider questions. It retains `for ...` and `in ...` qualifiers and contextual metadata. Other prompts use canonical text equality and context. Context is currently included as its supplied JSON text, so differently serialized or changing context can separate otherwise equivalent prompts.
+Automatic ingestion uses literal prompt identity and context for every domain. Normalization applies Unicode NFC and removes surrounding whitespace; case, punctuation, internal whitespace, negation and temporal wording remain significant. Embeddings still find related memories during retrieval, but similarity alone does not prove equivalence for reinforcement. Trusted internal callers may supply explicit intent, entities and constraints through `Request.Semantics`. Context is included as its supplied JSON text, so differently serialized or changing context can separate otherwise equivalent prompts.
 
-The group match must also meet `MatchSimilarity` (default `0.80`). A conflicting existing key and low cosine similarity produces an error rather than an automatic merge. New domains and language forms require deliberate extensions and labeled evaluation; the current extractor is not a general intent/entity model.
+The group match must also meet `MatchSimilarity` (default `0.80`). A conflicting existing key and low cosine similarity produces an error rather than an automatic merge. Literal grouping works across domains without adding language forms. Broader semantic equivalence requires a separately validated internal policy and labeled evaluation; the default does not infer intents or entities.
 
-Answer matching requires canonical equality. Canonicalization handles AWS/Amazon Web Services and selected affirmative/migration prefixes while retaining negations and numbers. The initial answer query uses `AnswerSimilarity`; a bounded fallback scan can match canonical aliases without that cosine threshold. Arbitrary answer paraphrases remain separate variants.
+Answer matching requires equality under the same domain-neutral normalization. No provider aliases or sentence prefixes are removed. The initial exact-text query uses `AnswerSimilarity`; a bounded fallback scan validates normalized equality in Go. Paraphrases and temporal updates remain separate variants. A correction stores the full replacement text and updates the prior answer lifecycle through feedback handling.
 
 Generated text conflicting with an active user-corrected variant is marked disputed. Previously superseded text is associated with its historical variant and does not become active again merely through repetition.
 
@@ -143,6 +143,10 @@ High-confidence complete corrections override status immediately, regardless of 
 The default classifier is deterministic and conservative. It cannot reliably resolve an ambiguous reference to an older turn, an unrecognized correction phrase, or the truth of an authorized user's assertion. Internal classifier replacement and maintenance reclassification exist, but neither is an extra consumer API.
 
 ## Deferred acceptance and recovery
+
+Full-turn ingestion commits an immutable submitted copy and a processing job before returning HTTP `202 Accepted` with `status: queued`. The worker processes each session's turns in submission order, preserving feedback targeting. Failed jobs remain pending and block later turns only in that session; committed projections are detected on retry to prevent duplicate inference and evidence. Raw session examples are available before learned memory indexing completes. Pending turns block implicit acceptance for that session.
+
+Retrieval accepts user prompts and commits their recording payload with the memory receipt. The worker copies queued prompts into the immutable `memory_user_prompts` ledger in batches of 100 per principal. A bot response can reference that receipt without resending the prompt; resolution uses the receipt directly and does not wait for the worker. Prompt-only records never become answer memories. This queue survives request cancellation and process restarts.
 
 Ordinary turns enqueue a durable job with `available_at = ingestion time + FeedbackWindow` (default 30 minutes). The service starts a worker automatically. It polls every five seconds and drains up to 50 due jobs per authorized session per pass.
 

@@ -23,38 +23,72 @@ import (
 	"unicode"
 )
 
+// Config selects verified local model artifacts, preprocessing, inference limits, and execution provider.
 type Config struct {
-	CUDA             bool              `json:"cuda"`
-	CUDAOptions      map[string]string `json:"cuda_options,omitempty"`
-	Library          string            `json:"library"`
-	Model            string            `json:"model"`
-	Vocabulary       string            `json:"vocabulary"`
-	ModelSHA256      string            `json:"model_sha256"`
-	VocabularySHA256 string            `json:"vocabulary_sha256"`
-	Version          string            `json:"version"`
-	Dims             int               `json:"dimensions"`
-	MaxTokens        int               `json:"max_tokens"`
-	Workers          int               `json:"workers"`
-	CacheSize        int               `json:"cache_size"`
-	BatchSize        int               `json:"batch_size"`
-	Output           string            `json:"output"`
-	TokenTypes       bool              `json:"token_types"`
+	// CUDA enables the CUDA execution provider instead of relying on CPU defaults.
+	CUDA bool `json:"cuda"`
+	// CUDAOptions maps CUDA provider option names to their string values.
+	CUDAOptions map[string]string `json:"cuda_options,omitempty"`
+	// Library is the ONNX Runtime shared-library path.
+	Library string `json:"library"`
+	// Model is the local float32 ONNX encoder artifact path.
+	Model string `json:"model"`
+	// Vocabulary is the matching uncased BERT WordPiece vocabulary path.
+	Vocabulary string `json:"vocabulary"`
+	// ModelSHA256 is the required 64-character model artifact checksum.
+	ModelSHA256 string `json:"model_sha256"`
+	// VocabularySHA256 is the required 64-character vocabulary artifact checksum.
+	VocabularySHA256 string `json:"vocabulary_sha256"`
+	// Version is the immutable model/preprocessing identity used to isolate vector comparisons.
+	Version string `json:"version"`
+	// Dims is the output vector width, restricted to 1–2000 for vector indexing.
+	Dims int `json:"dimensions"`
+	// MaxTokens bounds tokens including CLS and SEP, from 2 through 512.
+	MaxTokens int `json:"max_tokens"`
+	// Workers bounds simultaneous inference batches, from 1 through 64.
+	Workers int `json:"workers"`
+	// CacheSize bounds cached vectors by entry count; zero disables caching.
+	CacheSize int `json:"cache_size"`
+	// BatchSize bounds texts in one inference batch, from 1 through 128.
+	BatchSize int `json:"batch_size"`
+	// Output names the float32 ONNX output tensor to pool or normalize.
+	Output string `json:"output"`
+	// TokenTypes includes the token_type_ids input when the encoder requires it.
+	TokenTypes bool `json:"token_types"`
 }
+
+// entry is one LRU cache item containing a hashed input key and an owned vector.
 type entry struct {
-	key    string
+	// key is the SHA256 digest of the input text, not the raw text.
+	key string
+	// vector is the cached normalized embedding, copied before returning to callers.
 	vector []float32
 }
+
+// Engine reuses a local ONNX session with bounded concurrency and a normalized-vector cache.
+// Close only after embedding requests have stopped.
 type Engine struct {
-	cfg          Config
-	vocab        map[string]int64
-	session      *ort.DynamicAdvancedSession
-	slots        chan struct{}
-	mu           sync.Mutex
-	cache        map[string]*list.Element
-	lru          *list.List
-	Calls        atomic.Uint64
-	Nanos        atomic.Uint64
-	Hits         atomic.Uint64
+	// cfg is the validated startup configuration.
+	cfg Config
+	// vocab maps WordPiece token strings to their integer model IDs.
+	vocab map[string]int64
+	// session is the shared in-process ONNX inference session.
+	session *ort.DynamicAdvancedSession
+	// slots is the semaphore limiting concurrent inference batches.
+	slots chan struct{}
+	// mu protects the cache map and its LRU ordering.
+	mu sync.Mutex
+	// cache maps hashed text keys to LRU list elements.
+	cache map[string]*list.Element
+	// lru orders entries from most recently to least recently used.
+	lru *list.List
+	// Calls counts texts processed by acquired inference batches, including failed attempts.
+	Calls atomic.Uint64
+	// Nanos accumulates batch-processing nanoseconds after acquiring a worker slot.
+	Nanos atomic.Uint64
+	// Hits counts single-text requests served from the cache.
+	Hits atomic.Uint64
+	// runtimeOwned records whether Close must destroy the process-wide ONNX environment.
 	runtimeOwned bool
 }
 

@@ -23,12 +23,18 @@ import (
 	"time"
 )
 
+// config is the executable's startup configuration loaded from MEMORY_CONFIG.
 type config struct {
-	Address      string                 `json:"address"`
-	Embedding    embedding.Config       `json:"embedding"`
-	Scoring      m.Config               `json:"scoring"`
-	Tokens       map[string]m.Principal `json:"tokens"`
-	MetricsToken string                 `json:"metrics_token"`
+	// Address is the HTTP listen address, defaulting to :8080.
+	Address string `json:"address"`
+	// Embedding configures local model artifacts, preprocessing, and inference resources.
+	Embedding embedding.Config `json:"embedding"`
+	// Scoring overrides the default evidence and retrieval settings.
+	Scoring m.Config `json:"scoring"`
+	// Tokens maps configured bearer secrets to authorized tenant/user/agent principals.
+	Tokens map[string]m.Principal `json:"tokens"`
+	// MetricsToken protects operational metrics independently of consumer bearer tokens.
+	MetricsToken string `json:"metrics_token"`
 }
 
 func load() (config, error) {
@@ -190,6 +196,45 @@ func admin(ctx context.Context, command string, c config) error {
 				return err
 			}
 		}
+		var promptsApplied bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=3)`).Scan(&promptsApplied); err != nil {
+			return err
+		}
+		if !promptsApplied {
+			if _, err = tx.Exec(ctx, migrations.UserPrompts); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES(3)`); err != nil {
+				return err
+			}
+		}
+
+		var asyncApplied bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=4)`).Scan(&asyncApplied); err != nil {
+			return err
+		}
+		if !asyncApplied {
+			if _, err = tx.Exec(ctx, migrations.AsyncIngestion); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES(4)`); err != nil {
+				return err
+			}
+		}
+
+		var tasksApplied bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=5)`).Scan(&tasksApplied); err != nil {
+			return err
+		}
+		if !tasksApplied {
+			if _, err = tx.Exec(ctx, migrations.Tasks); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES(5)`); err != nil {
+				return err
+			}
+		}
+
 	} else {
 		if c.Embedding.Dims < 1 || c.Embedding.Dims > 2000 || c.Embedding.Version == "" {
 			return errors.New("invalid model configuration")
@@ -229,7 +274,7 @@ func admin(ctx context.Context, command string, c config) error {
 	role := os.Getenv("DB_RUNTIME_ROLE")
 	if role != "" {
 		name := pgx.Identifier{role}.Sanitize()
-		for _, q := range []string{"GRANT USAGE ON SCHEMA public TO " + name, "GRANT SELECT,INSERT,UPDATE ON memory_sessions,memory_interactions,memory_groups,memory_group_interactions,memory_answers,memory_answer_evidence,memory_feedback,memory_events,memory_retrieval_logs,memory_outbox TO " + name, "GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO " + name, "REVOKE ALL ON schema_migrations FROM " + name, "GRANT SELECT ON embedding_models TO " + name} {
+		for _, q := range []string{"GRANT USAGE ON SCHEMA public TO " + name, "GRANT SELECT,INSERT,UPDATE ON memory_sessions,memory_interactions,memory_groups,memory_group_interactions,memory_answers,memory_answer_evidence,memory_feedback,memory_events,memory_retrieval_logs,memory_outbox,memory_user_prompts,memory_ingest_turns,memory_ingest_jobs,memory_tasks,memory_task_turns TO " + name, "GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO " + name, "REVOKE ALL ON schema_migrations FROM " + name, "GRANT SELECT ON embedding_models TO " + name} {
 			if _, err = tx.Exec(ctx, q); err != nil {
 				return err
 			}

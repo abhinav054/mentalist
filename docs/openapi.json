@@ -42,16 +42,6 @@
           }
         },
         "responses": {
-          "200": {
-            "description": "Committed result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IngestResult"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Invalid request",
             "content": {
@@ -98,6 +88,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Raw turn saved durably; background learning queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResult"
                 }
               }
             }
@@ -346,7 +346,6 @@
         "additionalProperties": false,
         "required": [
           "session_id",
-          "prompt",
           "response"
         ],
         "properties": {
@@ -395,8 +394,25 @@
           },
           "scope_key": {
             "type": "string"
+          },
+          "retrieval_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Receipt from retrieval of this user prompt in the same session. Allows omission of prompt."
           }
-        }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "prompt"
+            ]
+          },
+          {
+            "required": [
+              "retrieval_id"
+            ]
+          }
+        ]
       },
       "RetrieveRequest": {
         "type": "object",
@@ -423,7 +439,7 @@
           },
           "prompt": {
             "type": "string",
-            "description": "Optional current prompt for semantic search. Omit to retrieve memories supported by this session only."
+            "description": "User prompt for semantic search, durably queued for background recording. Omit for session-only retrieval without a user-message record."
           },
           "top_k": {
             "type": "integer",
@@ -453,7 +469,7 @@
           "status": {
             "type": "string",
             "enum": [
-              "stored"
+              "queued"
             ]
           }
         }
@@ -538,6 +554,36 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Example"
+            }
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "memory_already_attached"
+            ]
+          },
+          "already_attached": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "answer_id",
+                "retrieval_id"
+              ],
+              "properties": {
+                "answer_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "retrieval_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
             }
           }
         }

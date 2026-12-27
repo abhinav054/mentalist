@@ -13,15 +13,24 @@ import (
 	"os"
 )
 
+// sample is one labeled JSONL case for feedback classification or prompt grouping.
 type sample struct {
-	Kind         string          `json:"kind"`
-	Message      string          `json:"message"`
-	ExpectedType string          `json:"expected_type"`
-	Left         string          `json:"left"`
-	Right        string          `json:"right"`
-	LeftContext  json.RawMessage `json:"left_context"`
+	// Kind selects feedback or grouping evaluation.
+	Kind string `json:"kind"`
+	// Message is the user feedback text for a feedback case.
+	Message string `json:"message"`
+	// ExpectedType is the ground-truth feedback classification label.
+	ExpectedType string `json:"expected_type"`
+	// Left is the first prompt in a grouping case.
+	Left string `json:"left"`
+	// Right is the second prompt compared with Left.
+	Right string `json:"right"`
+	// LeftContext optionally supplies JSON grouping context for Left.
+	LeftContext json.RawMessage `json:"left_context"`
+	// RightContext optionally supplies JSON grouping context for Right.
 	RightContext json.RawMessage `json:"right_context"`
-	Equivalent   bool            `json:"equivalent"`
+	// Equivalent is the ground-truth label for whether the prompts should share a group.
+	Equivalent bool `json:"equivalent"`
 }
 
 func main() {
